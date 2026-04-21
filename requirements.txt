@@ -1,0 +1,92 @@
+# ─────────────────────────────────────────────
+# RCA-AGENT Dependencies
+# ─────────────────────────────────────────────
+#
+# Install: pip install -r requirements.txt
+#
+# This file pins exact versions for reproducibility.
+# To upgrade, change the version and test.
+# ─────────────────────────────────────────────
+
+
+# ── Web Framework ──
+# FastAPI: the API layer (routes.py, main.py)
+# Uvicorn: ASGI server to run FastAPI
+#   [standard] extra includes: websockets, httptools, watchfiles (for --reload)
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+
+
+# ── Data Validation ──
+# Pydantic: request/response schemas (models/schemas.py)
+# Pydantic-settings: reads .env files into Settings class (config.py)
+#   Depends on python-dotenv internally for .env file parsing
+pydantic==2.9.0
+pydantic-settings==2.5.0
+python-dotenv==1.0.1
+
+
+# ── Agent Orchestration (LangGraph) ──
+# LangGraph: the state machine framework for multi-agent orchestration
+#   StateGraph, nodes, edges, conditional routing (graph/builder.py)
+# LangGraph checkpoint postgres: persists graph state in PostgreSQL
+#   Enables conversation continuity — pause/resume investigations
+#   (graph/builder.py → compile_graph_with_checkpointer)
+# LangChain core: base abstractions that LangGraph depends on
+#   We don't use LangChain's chains/agents, only the core types
+langgraph==0.4.1
+langgraph-checkpoint-postgres==2.0.0
+langchain-core
+
+
+# ── LLM Client ──
+# LiteLLM: OpenAI-compatible client for any LLM provider
+#   Used by: services/llm.py (direct calls), services/agent_executor.py (tool loop)
+#   Provides: acompletion() for chat, aembedding() for vector embeddings
+#   Connects to your custom gateway via api_key + api_base from config
+litellm==1.50.0
+
+
+# ── Database ──
+# SQLAlchemy: ORM + async database engine (db/database.py)
+#   [asyncio] extra includes async support
+# asyncpg: async PostgreSQL driver for SQLAlchemy
+#   Used in DATABASE_URL: postgresql+asyncpg://...
+# psycopg: sync PostgreSQL driver for LangGraph checkpointer
+#   The checkpointer needs psycopg (not asyncpg) under the hood
+#   [binary] extra includes pre-compiled C extension (faster install)
+# pgvector: vector similarity search extension for SQLAlchemy
+#   Provides the Vector column type for embeddings (db/database.py)
+#   Requires pgvector extension installed in PostgreSQL:
+#     CREATE EXTENSION IF NOT EXISTS vector;
+# Alembic: database migration tool (alembic/ directory)
+#   Manages schema changes: create tables, add columns, etc.
+sqlalchemy[asyncio]==2.0.35
+asyncpg==0.29.0
+#psycopg[binary]==3.2.0
+pgvector==0.3.5
+alembic==1.13.0
+
+
+# ── HTTP Client ──
+# httpx: async HTTP client for calling external APIs
+#   Used by: tools/elk.py (Elasticsearch queries)
+#            tools/airweave.py (Airweave semantic search)
+#            tools/contract_validator.py (Azure Repos OpenAPI spec fetch)
+httpx==0.27.0
+
+
+# ── Logging ──
+# structlog: structured logging with key-value pairs
+#   Used throughout the project for readable, searchable logs
+#   Example output: [info] elk_search_traces trace_id=abc-123 service=voucher-service
+structlog==24.4.0
+
+
+# ── Development / Testing ──
+# pytest: test runner (tests/ directory)
+# pytest-asyncio: support for async test functions
+#   Our agent nodes are all async, so tests need async support
+# httpx: also used by FastAPI TestClient for API tests
+pytest==8.3.0
+pytest-asyncio==0.24.0
