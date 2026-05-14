@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 import structlog
 
-from models.state import RCAState, InvestigationTrigger
+from models.state import RCAState
 
 logger = structlog.get_logger()
 
@@ -33,6 +33,7 @@ async def run_investigation(
     user_id: str = "anonymous",
     source: str = "chat",
     user_responses: list[str] | None = None,
+    airweave_collection: str | None = None,
 ) -> dict:
     """
     Run a full RCA investigation.
@@ -47,13 +48,6 @@ async def run_investigation(
     if session_id is None:
         session_id = str(uuid.uuid4())
 
-    trigger = InvestigationTrigger(
-        raw_query=raw_query,
-        source=source,
-        session_id=session_id,
-        user_id=user_id,
-    )
-
     initial_state: RCAState = {
         "trigger": {"raw_query": raw_query, "source": source, "session_id": session_id, "user_id": user_id},
         "investigation_plan": "",
@@ -62,18 +56,18 @@ async def run_investigation(
         "user_responses": user_responses or [],
         "triage": None,
         "elk_findings": None,
+        "elk_sufficient": True,
+        "elk_feedback_to_user": "",
         "code_findings": None,
-        "quality_evaluation": None,
-        "retry_count": 0,
-        "retry_feedback": [],
         "final_report": None,
         "current_phase": "init",
         "agent_log": [],
+        "airweave_collection": airweave_collection,
     }
 
     config = {"configurable": {"thread_id": session_id}}
 
-    logger.info("run_investigation", session_id=session_id, query=raw_query[:100])
+    logger.info("run_investigation", session_id=session_id, query=raw_query)
 
     result = await graph.ainvoke(initial_state, config)
 

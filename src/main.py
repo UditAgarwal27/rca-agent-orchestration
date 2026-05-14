@@ -7,9 +7,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import get_settings
-# from db.database import init_db, close_db
 from graph.builder import compile_graph_in_memory
 from services.investigation import set_compiled_graph
+from services.neo4j import init_neo4j_schema, close_neo4j_driver
+from tools.elk import close_elk_client
 from api.routes import router
 
 structlog.configure(
@@ -24,42 +25,37 @@ logger = structlog.get_logger()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup and shutdown logic."""
     settings = get_settings()
 
-    # Init database
-    # logger.info("initializing database")
-    # await init_db()
-
-    # Compile LangGraph with PostgreSQL checkpointer
     logger.info("compiling rca graph")
-
-    # Convert async SQLAlchemy URL to raw psycopg format for checkpointer
-    # db_uri = settings.database_url.replace("+asyncpg", "")
-    # compiled = await compile_graph_with_checkpointer(db_uri)
 
     compiled = compile_graph_in_memory()
     set_compiled_graph(compiled)
+
+    try:
+        await init_neo4j_schema()
+        logger.info("neo4j schema initialized")
+    except Exception as e:
+        logger.warning("neo4j_init_skipped", error=str(e))
 
     logger.info("rca-agent ready")
 
     yield
 
-    # Shutdown
-    # await close_db()
+    await close_elk_client()
+    await close_neo4j_driver()
     logger.info("rca-agent shutdown")
 
 
 app = FastAPI(
     title="RCA-AGENT",
-    description="AI-powered Root Cause Analysis agent for microservice architectures",
     version="0.1.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # tighten in production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

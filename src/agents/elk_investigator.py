@@ -1,41 +1,8 @@
 """
-ELK Investigator Agent
+ELK Investigator agent — searches Elasticsearch for traces, logs, and errors.
 
-This agent's job:
-    Given identifiers from the Triage agent (service name, time range,
-    maybe a trace ID), dig into Elasticsearch to find what went wrong.
-
-How it works:
-    1. We build a prompt telling the LLM what we know so far
-    2. We give the LLM 3 tools it can call:
-       - elk_search_traces  → find traces matching criteria
-       - elk_get_trace_detail → get full span tree for a trace
-       - elk_search_logs → search application logs
-    3. The agent_executor runs a loop:
-       - LLM reads the prompt and decides which tool to call first
-       - We execute the tool and return real data to the LLM
-       - LLM sees the data, decides if it needs another tool call
-       - Eventually LLM has enough info and returns its final analysis
-    4. We parse the JSON analysis and write it to the graph state
-
-Example flow:
-    LLM: "I'll search for traces in voucher-service around 4PM"
-         → calls elk_search_traces(service="voucher-service", time_start=..., time_end=...)
-
-    Tool returns: [{"trace_id": "abc-123", "status_code": 400, ...}, ...]
-
-    LLM: "Found trace abc-123 with a 400 error. Let me get the full span tree."
-         → calls elk_get_trace_detail(trace_id="abc-123")
-
-    Tool returns: {"spans": [...], "failed_spans": [{"service": "voucher-service", ...}]}
-
-    LLM: "The failure is in voucher-service. Let me check logs for more context."
-         → calls elk_search_logs(service="voucher-service", time_start=..., time_end=..., level="ERROR")
-
-    Tool returns: [{"message": "Invalid voucher type for journey", "error_stack_trace": "..."}]
-
-    LLM: "Now I have enough. Here's my analysis: {final JSON}"
-         → loop ends, we return the JSON
+Graph position: Orchestrator → Triage → [YOU ARE HERE] → Codebase Analyst
+                                              ↘ elk_feedback → END (if insufficient data)
 """
 
 from __future__ import annotations
@@ -46,36 +13,98 @@ import structlog
 from models.state import RCAState
 from prompts.elk_investigator import ELK_INVESTIGATOR_SYSTEM_PROMPT
 from services.agent_executor import run_agent_loop_json
-# from tools.registry import ELK_INVESTIGATOR_TOOLS
+from tools.elk import elk_search_traces, elk_get_trace_detail
 
 logger = structlog.get_logger()
 
 
+# ──────────────────────────────────────────────
+# Tool schemas (OpenAI function-calling format)
+# ──────────────────────────────────────────────
+
+ELK_TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "elk_search_traces",
+            "description": (
+                "Search Elasticsearch for failed transactions for a given service and time range. "
+                "Only accepts: service, time_start, time_end, trace_id, max_results. No other parameters."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string", "description": "Service name (e.g. 'voucherrx')"},
+                    "time_start": {"type": "string", "description": "ISO 8601 start time"},
+                    "time_end": {"type": "string", "description": "ISO 8601 end time"},
+                    "trace_id": {"type": "string", "description": "Optional trace ID to filter by"},
+                    "max_results": {"type": "integer", "description": "Max results to return (default 20)"},
+                },
+                "required": ["service", "time_start", "time_end"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "elk_get_trace_detail",
+            "description": (
+                "Fetch the complete distributed trace for a specific trace ID. "
+                "Returns all spans sorted chronologically with failed spans highlighted."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "trace_id": {"type": "string", "description": "The trace ID to fetch"},
+                    "max_spans": {"type": "integer", "description": "Max spans to return (default 100)"},
+                },
+                "required": ["trace_id"],
+            },
+        },
+    },
+    # {
+    #     "type": "function",
+    #     "function": {
+    #         "name": "elk_search_logs",
+    #         "description": (
+    #             "Search application logs for a specific service and time range. "
+    #             "Useful for stack traces, debug context, and error details not in traces."
+    #         ),
+    #         "parameters": {
+    #             "type": "object",
+    #             "properties": {
+    #                 "service": {"type": "string", "description": "Service name (e.g. 'voucher-service')"},
+    #                 "time_start": {"type": "string", "description": "ISO 8601 start time"},
+    #                 "time_end": {"type": "string", "description": "ISO 8601 end time"},
+    #                 "level": {"type": "string", "enum": ["ERROR", "WARN", "INFO", "DEBUG"], "description": "Minimum log level (default ERROR)"},
+    #                 "query": {"type": "string", "description": "Free-text filter on log messages"},
+    #                 "max_results": {"type": "integer", "description": "Max log entries to return (default 50)"},
+    #             },
+    #             "required": ["service", "time_start", "time_end"],
+    #         },
+    #     },
+    # },
+]
+
+ELK_TOOL_HANDLERS = {
+    "elk_search_traces": elk_search_traces,
+    "elk_get_trace_detail": elk_get_trace_detail,
+    # "elk_search_logs": elk_search_logs,
+}
+
+
+# ──────────────────────────────────────────────
+# Node function
+# ──────────────────────────────────────────────
+
 async def elk_investigator_node(state: RCAState) -> dict:
     """
-    LangGraph node function for the ELK Investigator agent.
-
-    Reads from state:
-        - triage: identifiers from the Triage agent
-        - retry_feedback: feedback from Resolution if this is a retry
-        - elk_findings: previous findings (on retry)
-
-    Writes to state:
-        - elk_findings: the investigation results
-        - current_phase: "elk_investigation"
-        - agent_log: audit trail entry
+    Queries ELK (Elasticsearch) for traces, failed spans, error logs,
+    and request payloads. Sets elk_sufficient=False if nothing useful
+    is found, triggering a feedback loop to ask the user for more details.
     """
-
-    # ── Step 1: Gather context from previous agents ──
-
-    triage = state.get("triage", {})
-
-    # ── Step 2: Build the prompt ──
-    #
-    # We tell the LLM:
-    # - What we know from triage (services, time range, etc.)
-    # - If this is a retry, what was wrong with the previous attempt
-    # - What tools it has available (handled by agent_executor)
+    triage = state.get("triage") or {}
 
     prompt_parts = [
         "Here is what we know from the Triage agent:",
@@ -85,90 +114,47 @@ async def elk_investigator_node(state: RCAState) -> dict:
         f"  Time range: {json.dumps(triage.get('time_range', {}))}",
         f"  Search terms: {triage.get('search_terms', [])}",
         f"  Customer ID: {triage.get('customer_id', 'not available')}",
-    ]
-
-    # ── Step 2b: Add retry context if this is a re-invocation ──
-    #
-    # The Resolution agent may have said "your findings were incomplete,
-    # I need you to also look at service-B's logs". That feedback
-    # comes through retry_feedback in the state.
-
-    retry_feedback = state.get("retry_feedback", [])
-    my_feedback = [
-        f for f in retry_feedback
-        if f.get("target_agent") == "elk_investigator"
-    ]
-
-    if my_feedback:
-        previous = state.get("elk_findings", {})
-        prompt_parts.extend([
-            "",
-            "╔══════════════════════════════════════════╗",
-            "║         THIS IS A RETRY INVOCATION       ║",
-            "╚══════════════════════════════════════════╝",
-            "",
-            f"Feedback from Resolution agent: {my_feedback[-1]['feedback']}",
-            "",
-            "What you found last time:",
-            f"  Trace ID: {previous.get('trace_id', 'none')}",
-            f"  Failed spans: {len(previous.get('failed_spans', []))}",
-            f"  Gaps you reported: {previous.get('gaps', [])}",
-            "",
-            "IMPORTANT: Do NOT repeat the same searches.",
-            "Try a DIFFERENT strategy based on the feedback above.",
-            "Examples: search upstream/downstream services, widen time range,",
-            "search logs at DEBUG level, look for a different trace.",
-        ])
-
-    prompt_parts.extend([
         "",
-        "Use your tools to investigate the error.",
-        "When you have enough data, produce your final JSON analysis.",
-    ])
+        "IMPORTANT: You may call each tool AT MOST ONCE. Do not repeat any tool call.",
+        "After your tool calls return, immediately produce your final JSON analysis.",
+    ]
 
     messages = [
         {"role": "system", "content": ELK_INVESTIGATOR_SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(prompt_parts)},
     ]
 
-    # ── Step 3: Run the agent loop ──
-    #
-    # This is where the magic happens:
-    #   agent_executor.run_agent_loop_json(messages, tools)
-    #
-    # It sends our prompt + tool definitions to the LLM.
-    # The LLM decides which tool(s) to call.
-    # The executor calls the actual Python functions (elk.py).
-    # Results go back to the LLM.
-    # Loop continues until LLM gives final JSON.
-    #
-    # max_iterations=10 means the LLM can make up to 10 tool calls
-    # before we force it to stop.
-
     parsed = await run_agent_loop_json(
         messages=messages,
-        # tools=ELK_INVESTIGATOR_TOOLS,
+        tool_schemas=ELK_TOOL_SCHEMAS,
+        tool_handlers=ELK_TOOL_HANDLERS,
         model_tier="medium",
-        max_iterations=10,
+        max_iterations=2,
     )
 
-    # ── Step 4: Write results to graph state ──
+    # ── ELK sufficiency is determined by the LLM ──
+    elk_sufficient = parsed.get("elk_sufficient", False)
+    elk_feedback = parsed.get("elk_feedback", "")
+
+    if not elk_sufficient and not elk_feedback:
+        elk_feedback = (
+            "ELK investigation could not find relevant data with the current details. "
+            "Please provide more details such as a trace ID, service name, or Kubernetes container name."
+        )
 
     logger.info(
         "elk_investigator_complete",
         trace_id=parsed.get("trace_id"),
         failed_span_count=len(parsed.get("failed_spans", [])),
         gaps=parsed.get("gaps", []),
+        elk_sufficient=elk_sufficient,
     )
 
     return {
-        # Main output — consumed by Codebase Analyst and Resolution agents
         "elk_findings": parsed,
-
-        # Track which phase we're in
+        "elk_sufficient": elk_sufficient,
+        "elk_feedback_to_user": elk_feedback,
         "current_phase": "elk_investigation",
-
-        # Audit trail — appends to agent_log list (uses the `add` reducer)
         "agent_log": [
             {
                 "agent": "elk_investigator",
@@ -177,6 +163,7 @@ async def elk_investigator_node(state: RCAState) -> dict:
                     "trace_id": parsed.get("trace_id"),
                     "failed_spans": len(parsed.get("failed_spans", [])),
                     "gaps": parsed.get("gaps", []),
+                    "elk_sufficient": elk_sufficient,
                 },
             }
         ],

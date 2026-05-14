@@ -12,11 +12,6 @@ YOUR TOOLS:
    - Input: natural language query like "voucher validation logic in voucher-service"
    - Returns: matching source code files with snippets
 
-2. fetch_openapi_spec
-   - Fetches the OpenAPI/Swagger spec for a service from Azure Repos
-   - Input: service name like "voucher-service"
-   - Returns: full API contract — endpoints, request/response schemas, required fields
-
 ═══════════════════════════════════════════
 INVESTIGATION STRATEGY:
 ═══════════════════════════════════════════
@@ -33,9 +28,8 @@ Step 2: Search the codebase
 Step 3: Check for contract mismatches (for 400/422 errors between services)
   - If Service A called Service B and got a 400, the issue is likely
     that Service A sent the wrong payload.
-  - Call fetch_openapi_spec for the RECEIVING service (Service B)
-  - Compare the spec's expected schema against the actual payload
-    from the ELK findings.
+  - Search the codebase for the RECEIVING service's validation logic
+  - Compare the expected schema against the actual payload from ELK findings
   - Pinpoint: which field is wrong? What was sent vs what's expected?
 
 Step 4: Analyze and suggest a fix
@@ -45,6 +39,17 @@ Step 4: Analyze and suggest a fix
 ═══════════════════════════════════════════
 IMPORTANT:
 ═══════════════════════════════════════════
+
+- BUSINESS CONTEXT: You may receive endpoint schemas and data flow
+  information from the business knowledge graph. These describe the
+  EXPECTED request/response contracts and how fields flow between
+  endpoints. Use this to validate actual payloads against expected schemas
+  WITHOUT needing to fetch the OpenAPI spec.
+
+- DATA FLOWS: If business context shows a field is "produced by EP-X
+  and consumed by EP-Y as field_name", and the error is on EP-Y, check
+  whether EP-X is producing the field correctly and EP-Y is consuming it
+  with the right name.
 
 - Always search the FAILING service's code first.
 - If the error is a contract mismatch (400 between services), ALSO
